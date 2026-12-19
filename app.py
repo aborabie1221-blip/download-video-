@@ -464,7 +464,7 @@ def cleanup_loop():
                     dead.append(jid)
                 elif status in ("done", "error") and now - created > JOB_TTL:
                     dead.append(jid)
-                elif status in ("downloading", "merging", "queued") and now - created > 3 * 3600:
+                elif status in ("downloading", "merging", "queued", "uploading") and now - created > 3 * 3600:
                     dead.append(jid)
             for jid in dead:
                 JOBS.pop(jid, None)
@@ -511,7 +511,7 @@ def start():
     if not re.match(r"^https?://", url, re.I):
         return jsonify(error="حط لينك صحيح يبدأ بـ http"), 400
     with JOBS_LOCK:
-        active = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "downloading", "merging"))
+        active = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "downloading", "merging", "uploading"))
     if active >= MAX_QUEUE:
         return jsonify(error="في طلبات كتير في الطابور دلوقتي. استنى شوية وجرب تاني."), 429
     jid = uuid.uuid4().hex[:12]
@@ -523,6 +523,125 @@ def start():
         }
     Q.put(jid)
     return jsonify(id=jid)
+
+
+# ---------------------------------------------------------------------------
+# Phone-side download: the phone fetches the HLS segments itself (so the video
+# host sees the phone's IP, which is what tokenised links are tied to) and
+# uploads them here piece by piece. The server only remuxes to mp4.
+# ---------------------------------------------------------------------------
+UP_LOCK = threading.Lock()
+
+
+def _ext(v):
+    return "mp4" if v == "mp4" else "ts"
+
+
+def finish_upload(jid):
+    try:
+        import subprocess
+        with JOBS_LOCK:
+            j = JOBS.get(jid) or {}
+            vext, aext, title = j.get("vext", "ts"), j.get("aext"), j.get("title", "")
+        if not FFMPEG:
+            raise RuntimeError("ffmpeg not found")
+        jdir = DOWNLOAD_DIR / jid
+        vf = jdir / ("v." + vext)
+        af = (jdir / ("a." + aext)) if aext else None
+        if af is not None and not (af.exists() and af.stat().st_size > 0):
+            af = None
+        if not vf.exists() or vf.stat().st_size == 0:
+            raise RuntimeError("no file produced")
+        out = jdir / "dl_video.mp4"
+        cmd = [FFMPEG, "-y", "-loglevel", "error", "-nostdin", "-i", str(vf)]
+        if af is not None:
+            cmd += ["-i", str(af), "-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-c", "copy", "-movflags", "+faststart", str(out)]
+        r = subprocess.run(cmd, capture_output=True, timeout=1800)
+        if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            raise RuntimeError("ffmpeg remux failed: " + (r.stderr or b"").decode("utf-8", "ignore")[:300])
+        vf.unlink(missing_ok=True)
+        if af is not None:
+            af.unlink(missing_ok=True)
+        safe = re.sub(r"[^\w\s\-\.\(\)\[\]]+", "", title or "", flags=re.UNICODE).strip()
+        safe = re.sub(r"\s+", " ", safe)[:70] or "video"
+        set_state(jid, status="done", percent=100, file=str(out), filename=safe + ".mp4",
+                  size=out.stat().st_size, finished_at=time.time())
+    except Exception as e:  # noqa: BLE001
+        detail = str(e)
+        fail(jid, arabic_error(detail, {}), detail)
+
+
+@app.post("/api/up/start")
+def up_start():
+    data = request.get_json(silent=True) or {}
+    with JOBS_LOCK:
+        active = sum(1 for j in JOBS.values()
+                     if j.get("status") in ("queued", "downloading", "merging", "uploading"))
+    if active >= MAX_QUEUE:
+        return jsonify(error="في طلبات كتير في الطابور دلوقتي. استنى شوية وجرب تاني."), 429
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(str(DOWNLOAD_DIR)).free < MIN_FREE:
+        return jsonify(error=MSG_DISK), 507
+    jid = uuid.uuid4().hex[:12]
+    (DOWNLOAD_DIR / jid).mkdir(parents=True, exist_ok=True)
+    with JOBS_LOCK:
+        JOBS[jid] = {
+            "id": jid, "url": "", "status": "uploading", "percent": 0,
+            "created": time.time(), "title": _clean(data.get("title"), 120),
+            "speed": 0, "eta": 0, "got": 0, "total": 0, "flags": {}, "ctx": {},
+            "vext": _ext(data.get("vext")), "aext": _ext(data.get("aext")) if data.get("aext") else None,
+            "up": {"v": 0, "a": 0}, "bytes": 0,
+        }
+    return jsonify(id=jid)
+
+
+@app.post("/api/up/<jid>/<track>")
+def up_chunk(jid, track):
+    if track not in ("v", "a"):
+        return jsonify(error="track غلط."), 400
+    idx = request.args.get("i", type=int)
+    body = request.get_data()
+    if idx is None or idx < 0:
+        return jsonify(error="رقم الجزء ناقص."), 400
+    with UP_LOCK:
+        with JOBS_LOCK:
+            j = JOBS.get(jid)
+            if not j or j.get("status") != "uploading":
+                return jsonify(error="الطلب ده خلص أو اتمسح على السيرفر."), 404
+            expected = j["up"][track]
+            ext = j["vext"] if track == "v" else (j.get("aext") or "ts")
+            total = j["bytes"]
+        if idx < expected:
+            return jsonify(ok=True, next=expected)          # retry of a chunk we already have
+        if idx > expected:
+            return jsonify(error="جزء ناقص قبل ده.", next=expected), 409
+        if total + len(body) > MAX_BYTES:
+            fail(jid, MSG_TOO_BIG.format(limit=limit_text()), "too big")
+            return jsonify(error=MSG_TOO_BIG.format(limit=limit_text())), 413
+        with open(DOWNLOAD_DIR / jid / (track + "." + ext), "ab") as f:
+            f.write(body)
+        with JOBS_LOCK:
+            j = JOBS.get(jid)
+            if j is not None:
+                j["up"][track] = expected + 1
+                j["bytes"] = total + len(body)
+    return jsonify(ok=True, next=expected + 1)
+
+
+@app.post("/api/up/<jid>/finish")
+def up_finish(jid):
+    with JOBS_LOCK:
+        j = JOBS.get(jid)
+        if not j or j.get("status") != "uploading":
+            return jsonify(error="الطلب ده خلص أو اتمسح على السيرفر."), 404
+        if j["up"]["v"] <= 0:
+            return jsonify(error="مفيش أجزاء اترفعت."), 400
+        j["status"] = "merging"
+        j["percent"] = 99
+        j["total"] = j.get("bytes", 0)
+    threading.Thread(target=finish_upload, args=(jid,), daemon=True).start()
+    return jsonify(ok=True)
 
 
 @app.get("/api/job/<jid>")
