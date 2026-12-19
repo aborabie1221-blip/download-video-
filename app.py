@@ -403,6 +403,17 @@ def index():
     return PAGE, 200, {"Content-Type": "text/html; charset=utf-8"}
 
 
+@app.after_request
+def cors(resp):
+    """الإضافة بتنده الـAPI من أصل تاني، فمحتاجة CORS."""
+    if request.path.startswith("/api/"):
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Max-Age"] = "86400"
+    return resp
+
+
 @app.get("/healthz")
 def healthz():
     return "ok", 200, {"Content-Type": "text/plain; charset=utf-8"}
