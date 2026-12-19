@@ -40,6 +40,68 @@ def find_ffmpeg():
 
 FFMPEG = find_ffmpeg()
 
+
+def _clean(v, limit):
+    v = str(v or "")
+    v = v.replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    return v.strip()[:limit]
+
+
+def _http_or_empty(v, limit=2000):
+    v = _clean(v, limit)
+    return v if re.match(r"^https?://", v, re.I) else ""
+
+
+def make_ctx(data):
+    """Session info sent by the extension: cookies, UA, Referer, Origin."""
+    host = _clean(data.get("cookie_host"), 255).lower()
+    if not re.match(r"^[a-z0-9.\-]+$", host):
+        host = ""
+    return {
+        "cookies": _clean(data.get("cookies"), 8000),
+        "ua": _clean(data.get("user_agent"), 400),
+        "referer": _http_or_empty(data.get("referer")),
+        "origin": _http_or_empty(data.get("origin"), 300),
+        "top": _http_or_empty(data.get("top_page")),
+        "host": host,
+    }
+
+
+def cookie_pairs(ctx):
+    out = []
+    for part in (ctx.get("cookies") or "").split(";"):
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name, value = name.strip(), value.strip()
+        if name and not re.search(r"[\s;]", name) and "\t" not in value:
+            out.append((name, value))
+    return out
+
+
+def build_headers(url, ctx):
+    ctx = ctx or {}
+    ref = ctx.get("referer") or ctx.get("top") or \
+        urllib.parse.urlparse(url)._replace(path="/", query="").geturl()
+    h = {"User-Agent": ctx.get("ua") or UA, "Referer": ref}
+    if ctx.get("origin"):
+        h["Origin"] = ctx["origin"]
+    return h
+
+
+def write_cookiefile(job_id, ctx):
+    """Netscape cookie file scoped to the host the cookies came from (not sent to other hosts)."""
+    pairs = cookie_pairs(ctx or {})
+    host = (ctx or {}).get("host")
+    if not pairs or not host:
+        return None
+    path = DOWNLOAD_DIR / (job_id + ".cookies.txt")
+    lines = ["# Netscape HTTP Cookie File"]
+    for name, value in pairs:
+        lines.append("\t".join([host, "FALSE", "/", "FALSE", "2147483647", name, value]))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 Q = queue.Queue()
@@ -56,6 +118,8 @@ MSG_DISK = "مساحة السيرفر قربت تخلص. جرّب تاني بع�
 MSG_404 = "اللينك ده مش موجود (404). اتأكد منه وجرب تاني."
 MSG_NOFILE = "الموقع مطلعش ملف فيديو من اللينك ده. جرّب لينك مباشر (mp4 أو m3u8)."
 MSG_GEO = "الفيديو محجوب جغرافيًا عن السيرفر."
+MSG_403 = ("الموقع رفض السيرفر (403). غالبًا لينك الفيديو مربوط بالـIP بتاع تليفونك، "
+           "أو محتاج Referer/كوكيز مش واصلين. جرّب والسيرفر على نفس شبكة التليفون.")
 
 
 class TooBig(Exception):
@@ -75,8 +139,12 @@ def arabic_error(detail, flags=None):
     d = (detail or "").lower()
     if flags.get("too_big") or "max-filesize" in d or "larger than" in d or "file is larger" in d:
         return MSG_TOO_BIG.format(limit=limit_text())
-    if "ffmpeg" in d and ("not found" in d or "not installed" in d or "ffprobe" in d):
+    if "ffmpeg not found" in d or "ffmpeg is not installed" in d or "ffprobe and ffmpeg not found" in d:
         return MSG_FFMPEG
+    if "403" in d and ("forbidden" in d or "http error 403" in d or "returned 403" in d):
+        return MSG_403
+    if "401" in d and ("unauthorized" in d or "http error 401" in d or "returned 401" in d):
+        return MSG_403
     if "unsupported url" in d:
         return MSG_UNSUPPORTED
     if "404" in d and ("not found" in d or "http error 404" in d):
@@ -121,6 +189,10 @@ def worker():
                 flags = dict(JOBS.get(job_id, {}).get("flags") or {})
             fail(job_id, arabic_error(detail, flags), detail)
         finally:
+            try:
+                (DOWNLOAD_DIR / (job_id + ".cookies.txt")).unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
             Q.task_done()
 
 
@@ -147,14 +219,14 @@ def looks_direct(url):
     return path.endswith(MEDIA_EXT)
 
 
-def direct_download(url, jdir, job_id):
+def direct_download(url, jdir, job_id, ctx=None):
     """Plain HTTP download for direct media links yt-dlp's generic extractor chokes on."""
-    req = urllib.request.Request(url, headers={
-        "User-Agent": UA,
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": urllib.parse.urlparse(url)._replace(path="/", query="").geturl(),
-    })
+    hdrs = {"Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+    hdrs.update(build_headers(url, ctx))
+    host = (ctx or {}).get("host")
+    if host and urllib.parse.urlparse(url).hostname == host and cookie_pairs(ctx):
+        hdrs["Cookie"] = "; ".join(k + "=" + v for k, v in cookie_pairs(ctx))
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=30) as r:
         total = int(r.headers.get("Content-Length") or 0)
         if total and total > MAX_BYTES:
@@ -202,12 +274,20 @@ def direct_download(url, jdir, job_id):
     return dest
 
 
-def remux(src, dest):
+def remux(src, dest, ctx=None):
     if not FFMPEG:
         raise RuntimeError("ffmpeg not found")
     import subprocess
-    cmd = [FFMPEG, "-y", "-loglevel", "error", "-nostdin", "-user_agent", UA,
-           "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(dest)]
+    cmd = [FFMPEG, "-y", "-loglevel", "error", "-nostdin"]
+    if str(src).startswith(("http://", "https://")):
+        hdrs = build_headers(str(src), ctx)
+        cmd += ["-user_agent", hdrs.pop("User-Agent")]
+        cmd += ["-headers", "".join("%s: %s\r\n" % kv for kv in hdrs.items())]
+        host = (ctx or {}).get("host")
+        pairs = cookie_pairs(ctx or {})
+        if host and pairs:
+            cmd += ["-cookies", "".join("%s=%s; path=/; domain=%s;\r\n" % (k, v, host) for k, v in pairs)]
+    cmd += ["-i", str(src), "-c", "copy", "-movflags", "+faststart", str(dest)]
     r = subprocess.run(cmd, capture_output=True, timeout=1800)
     if r.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         raise RuntimeError("ffmpeg remux failed: " + (r.stderr or b"").decode("utf-8", "ignore")[:300])
@@ -230,6 +310,7 @@ def run_job(job_id):
     if not job or job.get("cancel"):
         return
     url = job["url"]
+    ctx = job.get("ctx") or {}
     jdir = DOWNLOAD_DIR / job_id
     jdir.mkdir(parents=True, exist_ok=True)
 
@@ -290,7 +371,11 @@ def run_job(job_id):
         "postprocessor_hooks": [pp_hook],
         "cachedir": False,
         "nopart": False,
+        "http_headers": build_headers(url, ctx),
     }
+    cf = write_cookiefile(job_id, ctx)
+    if cf:
+        opts["cookiefile"] = str(cf)
     if FFMPEG:
         opts["ffmpeg_location"] = FFMPEG
 
@@ -333,16 +418,16 @@ def run_job(job_id):
         if upath.endswith(".m3u8"):
             # a playlist has to be read from its own URL so segment links still resolve
             set_state(job_id, status="merging", percent=99, title="فيديو")
-            remux(url, jdir / "dl_video.mp4")
+            remux(url, jdir / "dl_video.mp4", ctx)
         else:
-            raw = direct_download(url, jdir, job_id)
+            raw = direct_download(url, jdir, job_id, ctx)
             ext = raw.suffix.lower()
             if ext in (".mp4", ".m4v", ".mov"):
                 raw.rename(jdir / ("dl_" + raw.name[4:]))
             else:
                 set_state(job_id, status="merging", percent=99)
                 out = jdir / ("dl_" + os.path.splitext(raw.name[4:])[0] + ".mp4")
-                remux(raw, out)
+                remux(raw, out, ctx)
                 raw.unlink(missing_ok=True)
         info2 = None
 
@@ -434,7 +519,7 @@ def start():
         JOBS[jid] = {
             "id": jid, "url": url, "status": "queued", "percent": 0,
             "created": time.time(), "title": "", "speed": 0, "eta": 0,
-            "got": 0, "total": 0, "flags": {},
+            "got": 0, "total": 0, "flags": {}, "ctx": make_ctx(data),
         }
     Q.put(jid)
     return jsonify(id=jid)
