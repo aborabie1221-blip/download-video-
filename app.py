@@ -137,6 +137,10 @@ def limit_text():
 def arabic_error(detail, flags=None):
     flags = flags or {}
     d = (detail or "").lower()
+    # yt-dlp appends generic hints ("use --cookies...", "please report this issue...");
+    # they are not the real cause, so they must not drive the classification.
+    d = d.replace("--cookies-from-browser", "").replace("--cookies", "")
+    d = d.split("; please report this issue")[0]
     if flags.get("too_big") or "max-filesize" in d or "larger than" in d or "file is larger" in d:
         return MSG_TOO_BIG.format(limit=limit_text())
     if "ffmpeg not found" in d or "ffmpeg is not installed" in d or "ffprobe and ffmpeg not found" in d:
@@ -197,7 +201,8 @@ def worker():
 
 
 def fail(job_id, msg, detail):
-    set_state(job_id, status="error", error=msg, detail=(detail or "")[:600],
+    clean_detail = re.sub(r"\s+", " ", (detail or "").split("; please report this issue")[0]).strip()
+    set_state(job_id, status="error", error=msg, detail=clean_detail[:260],
               finished_at=time.time())
     with JOBS_LOCK:
         job = JOBS.get(job_id)
